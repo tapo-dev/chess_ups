@@ -10,15 +10,27 @@ public class Session : MonoBehaviour {
     const int MaxStrikes = 3;
 
     [SerializeField] LoginView loginView;
+    [SerializeField] LobbyView lobbyView;
+    [SerializeField] WaitingView waitingView;
 
     Connection connection;
     ClientState state = ClientState.Offline;
     string nick;
     string pendingRequest; // opcode of the request waiting for its reply, null if none
+    int requestedRoom;     // room of the last JOIN, to check JOIN_OK
+    string colour;         // WHITE or BLACK in the current game
+    string opponent;
     int strikes;           // invalid messages from the server, like the server counts them for clients
 
     void Awake() {
         loginView.ConnectRequested += OnConnectRequested;
+        lobbyView.JoinRequested += OnJoinRequested;
+        lobbyView.LogoutRequested += OnLogoutRequested;
+        waitingView.LeaveRequested += OnLeaveRequested;
+    }
+
+    void Start() {
+        ShowPanel();
     }
 
     void OnDestroy() {
@@ -41,6 +53,26 @@ public class Session : MonoBehaviour {
         SetState(ClientState.Connecting);
         loginView.SetInteractable(false);
         loginView.ShowStatus("Connecting to " + host + ":" + port + "...");
+    }
+
+    void OnJoinRequested(int room) {
+        if (state != ClientState.Lobby || pendingRequest != null)
+            return;
+        requestedRoom = room;
+        lobbyView.ShowStatus("Joining room " + room + "...");
+        SendRequest("JOIN " + room);
+    }
+
+    void OnLeaveRequested() {
+        if (state != ClientState.Waiting || pendingRequest != null)
+            return;
+        SendRequest("LEAVE");
+    }
+
+    void OnLogoutRequested() {
+        if (state != ClientState.Lobby || pendingRequest != null)
+            return;
+        SendRequest("LOGOUT");
     }
 
     void HandleEvent(NetEvent ev) {
@@ -69,6 +101,12 @@ public class Session : MonoBehaviour {
         }
         switch (msg.Opcode) {
             case "LOGIN_OK": OnLoginOk(msg); break;
+            case "ROOMS": OnRooms(msg); break;
+            case "JOIN_OK": OnJoinOk(msg); break;
+            case "LEAVE_OK": OnLeaveOk(msg); break;
+            case "LOGOUT_OK": OnLogoutOk(msg); break;
+            case "GAME_START": OnGameStart(msg); break;
+            case "GAME_END": OnGameEnd(msg); break;
             case "ERR": OnErr(msg); break;
             default: Strike("unknown or unexpected opcode " + msg.Opcode); break;
         }
@@ -80,13 +118,81 @@ public class Session : MonoBehaviour {
             Strike("unexpected LOGIN_OK");
             return;
         }
-        if (msg.Args[0] == "LOBBY") {
-            SetState(ClientState.Lobby);
-            loginView.ShowStatus("Logged in as " + nick);
-        } else {
+        if (msg.Args[0] == "GAME") {
             // TODO part 2: back in a running game after an outage, GAME_STATE follows
             Disconnect("Returning to a running game is not supported yet");
+            return;
         }
+        SetState(ClientState.Lobby);
+        lobbyView.SetNick(nick);
+        lobbyView.ShowRooms(new RoomInfo[0]);
+        lobbyView.ShowStatus("");
+        SendRequest("LIST");
+    }
+
+    // ROOMS count entry..., the reply to LIST, and also sent by itself whenever a room changes
+    void OnRooms(Message msg) {
+        if (state != ClientState.Lobby || !Message.TryParseRooms(msg, out RoomInfo[] rooms)) {
+            Strike("unexpected ROOMS");
+            return;
+        }
+        IsReplyTo("LIST"); // a ROOMS sent by itself answers nothing
+        lobbyView.ShowRooms(rooms);
+    }
+
+    // JOIN_OK room, the reply to JOIN; GAME_START follows if someone was waiting
+    void OnJoinOk(Message msg) {
+        if (msg.Args.Length != 1 || !Message.TryParseNumber(msg.Args[0], 0, Message.MaxRooms - 1, out int room)
+                || room != requestedRoom || !IsReplyTo("JOIN")) {
+            Strike("unexpected JOIN_OK");
+            return;
+        }
+        SetState(ClientState.Waiting);
+        waitingView.ShowWaiting(room);
+    }
+
+    // LEAVE_OK, the reply to LEAVE; ROOMS follows
+    void OnLeaveOk(Message msg) {
+        if (msg.Args.Length != 0 || !IsReplyTo("LEAVE")) {
+            Strike("unexpected LEAVE_OK");
+            return;
+        }
+        SetState(ClientState.Lobby);
+        lobbyView.ShowStatus("");
+    }
+
+    // LOGOUT_OK, the reply to LOGOUT; the server then closes the connection
+    void OnLogoutOk(Message msg) {
+        if (msg.Args.Length != 0 || !IsReplyTo("LOGOUT")) {
+            Strike("unexpected LOGOUT_OK");
+            return;
+        }
+        CloseConnection();
+        loginView.ShowStatus("Logged out");
+    }
+
+    // GAME_START colour opponent, while waiting in a room
+    void OnGameStart(Message msg) {
+        if (state != ClientState.Waiting || msg.Args.Length != 2 || !Message.IsColour(msg.Args[0])
+                || !Message.IsValidNick(msg.Args[1]) || msg.Args[1] == nick) {
+            Strike("unexpected GAME_START");
+            return;
+        }
+        colour = msg.Args[0];
+        opponent = msg.Args[1];
+        SetState(colour == "WHITE" ? ClientState.MyTurn : ClientState.OpponentTurn);
+        waitingView.ShowGameStarted(opponent, colour);
+    }
+
+    // GAME_END winner reason; both players are back in the lobby and ROOMS follows
+    void OnGameEnd(Message msg) {
+        bool inGame = state == ClientState.MyTurn || state == ClientState.OpponentTurn;
+        if (!inGame || msg.Args.Length != 2 || !Message.IsWinner(msg.Args[0]) || !Message.IsReason(msg.Args[1])) {
+            Strike("unexpected GAME_END");
+            return;
+        }
+        SetState(ClientState.Lobby);
+        lobbyView.ShowStatus(ResultText(msg.Args[0], msg.Args[1]));
     }
 
     // ERR <code>, the reply to any request
@@ -97,14 +203,20 @@ public class Session : MonoBehaviour {
         }
         string request = pendingRequest;
         string code = msg.Args[0];
-        pendingRequest = null;
+        SetPending(null);
         Debug.LogWarning("[net] " + request + " refused: " + code);
 
-        if (state == ClientState.Login) {
-            // the player can fix the nick and connect again
-            Disconnect(code == "SERVER_FULL" ? "The server is full"
-                     : code == "INVALID_NICK" ? "The server refused the nickname"
-                     : "Login failed: " + code);
+        switch (request) {
+            case "LOGIN":
+                // the player can fix the nick and connect again
+                Disconnect(code == "SERVER_FULL" ? "The server is full"
+                         : code == "INVALID_NICK" ? "The server refused the nickname"
+                         : "Login failed: " + code);
+                break;
+            case "JOIN":
+                lobbyView.ShowError(code == "ROOM_FULL" ? "Room " + requestedRoom + " is full" : "Could not join: " + code);
+                break;
+            // LEAVE gets WRONG_STATE when the game started meanwhile; GAME_START has moved us on already
         }
     }
 
@@ -114,16 +226,23 @@ public class Session : MonoBehaviour {
             Debug.LogError("[net] " + line + " not sent, still waiting for the reply to " + pendingRequest);
             return;
         }
-        pendingRequest = line.Split(' ')[0];
+        SetPending(line.Split(' ')[0]);
         Debug.Log("[net] -> " + line);
         connection.Send(line);
+    }
+
+    // The buttons are locked while a request waits for its reply
+    void SetPending(string request) {
+        pendingRequest = request;
+        lobbyView.SetInteractable(request == null);
+        waitingView.SetInteractable(request == null);
     }
 
     // True if the reply answers the request we are waiting for; that request is then done
     bool IsReplyTo(string request) {
         if (pendingRequest != request)
             return false;
-        pendingRequest = null;
+        SetPending(null);
         return true;
     }
 
@@ -138,12 +257,16 @@ public class Session : MonoBehaviour {
     // Closes the connection and goes back to the login panel with an error
     void Disconnect(string reason) {
         Debug.Log("[net] disconnected: " + reason);
+        CloseConnection();
+        loginView.ShowError(reason);
+    }
+
+    void CloseConnection() {
         connection?.Close();
         connection = null;
-        pendingRequest = null;
+        SetPending(null);
         SetState(ClientState.Offline);
         loginView.SetInteractable(true);
-        loginView.ShowError(reason);
     }
 
     void SetState(ClientState newState) {
@@ -151,5 +274,24 @@ public class Session : MonoBehaviour {
             return;
         Debug.Log("[state] " + state + " -> " + newState);
         state = newState;
+        ShowPanel();
+    }
+
+    // One panel per state; the game panel comes with the game slice
+    void ShowPanel() {
+        bool inGame = state == ClientState.MyTurn || state == ClientState.OpponentTurn;
+        loginView.gameObject.SetActive(state == ClientState.Offline || state == ClientState.Connecting || state == ClientState.Login);
+        lobbyView.gameObject.SetActive(state == ClientState.Lobby);
+        waitingView.gameObject.SetActive(state == ClientState.Waiting || inGame);
+    }
+
+    string ResultText(string winner, string reason) {
+        string result = winner == "DRAW" ? "Draw" : winner == colour ? "You won" : "You lost";
+        switch (reason) {
+            case "CHECKMATE": return result + " by checkmate";
+            case "STALEMATE": return result + ", stalemate";
+            case "RESIGN": return result + (winner == colour ? ", " + opponent + " resigned" : ", you resigned");
+            default: return result + ", " + opponent + " left the game"; // OPPONENT_LEFT
+        }
     }
 }
