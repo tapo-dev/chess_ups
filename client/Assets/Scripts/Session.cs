@@ -12,6 +12,7 @@ public class Session : MonoBehaviour {
     [SerializeField] LoginView loginView;
     [SerializeField] LobbyView lobbyView;
     [SerializeField] WaitingView waitingView;
+    [SerializeField] GameView gameView;
 
     Connection connection;
     ClientState state = ClientState.Offline;
@@ -20,6 +21,9 @@ public class Session : MonoBehaviour {
     int requestedRoom;     // room of the last JOIN, to check JOIN_OK
     string colour;         // WHITE or BLACK in the current game
     string opponent;
+    Board board;
+    string pendingMove;    // the move of the last MOVE, applied on MOVE_OK
+    bool showingResult;    // game over, the final board stays until Back to lobby
     int strikes;           // invalid messages from the server, like the server counts them for clients
 
     void Awake() {
@@ -27,6 +31,9 @@ public class Session : MonoBehaviour {
         lobbyView.JoinRequested += OnJoinRequested;
         lobbyView.LogoutRequested += OnLogoutRequested;
         waitingView.LeaveRequested += OnLeaveRequested;
+        gameView.MoveRequested += OnMoveRequested;
+        gameView.ResignRequested += OnResignRequested;
+        gameView.BackRequested += OnBackRequested;
     }
 
     void Start() {
@@ -75,6 +82,26 @@ public class Session : MonoBehaviour {
         SendRequest("LOGOUT");
     }
 
+    void OnMoveRequested(string move) {
+        if (state != ClientState.MyTurn || pendingRequest != null || !Message.IsValidMove(move))
+            return;
+        pendingMove = move;
+        gameView.ShowStatus("");
+        SendRequest("MOVE " + move);
+    }
+
+    void OnResignRequested() {
+        bool inGame = state == ClientState.MyTurn || state == ClientState.OpponentTurn;
+        if (!inGame || pendingRequest != null)
+            return;
+        SendRequest("RESIGN");
+    }
+
+    void OnBackRequested() {
+        showingResult = false;
+        ShowPanel();
+    }
+
     void HandleEvent(NetEvent ev) {
         switch (ev.Kind) {
             case NetEventKind.Connected:
@@ -106,6 +133,9 @@ public class Session : MonoBehaviour {
             case "LEAVE_OK": OnLeaveOk(msg); break;
             case "LOGOUT_OK": OnLogoutOk(msg); break;
             case "GAME_START": OnGameStart(msg); break;
+            case "MOVE_OK": OnMoveOk(msg); break;
+            case "OPPONENT_MOVED": OnOpponentMoved(msg); break;
+            case "RESIGN_OK": OnResignOk(msg); break;
             case "GAME_END": OnGameEnd(msg); break;
             case "ERR": OnErr(msg); break;
             default: Strike("unknown or unexpected opcode " + msg.Opcode); break;
@@ -180,8 +210,47 @@ public class Session : MonoBehaviour {
         }
         colour = msg.Args[0];
         opponent = msg.Args[1];
-        SetState(colour == "WHITE" ? ClientState.MyTurn : ClientState.OpponentTurn);
-        waitingView.ShowGameStarted(opponent, colour);
+        bool white = colour == "WHITE";
+        board = new Board();
+        SetState(white ? ClientState.MyTurn : ClientState.OpponentTurn); // first, so GameView.Awake has made the squares
+        gameView.StartGame(board, nick, opponent, white);
+        gameView.SetTurn(white);
+    }
+
+    // MOVE_OK, the reply to MOVE; only now is the move played on our board
+    void OnMoveOk(Message msg) {
+        if (msg.Args.Length != 0 || state != ClientState.MyTurn || !IsReplyTo("MOVE")) {
+            Strike("unexpected MOVE_OK");
+            return;
+        }
+        board.Apply(pendingMove);
+        gameView.ShowMove(pendingMove);
+        gameView.SetTurn(false);
+        SetState(ClientState.OpponentTurn);
+    }
+
+    // OPPONENT_MOVED move, while it is the opponent's turn
+    void OnOpponentMoved(Message msg) {
+        if (state != ClientState.OpponentTurn) {
+            Strike("unexpected OPPONENT_MOVED");
+            return;
+        }
+        // the server has already passed the turn to us, so a bad move cannot just be ignored
+        if (msg.Args.Length != 1 || !Message.IsValidMove(msg.Args[0]) || !IsOpponentsMove(msg.Args[0])) {
+            Debug.LogWarning("[net] invalid move from server: " + Message.Printable(string.Join(" ", msg.Args)));
+            Disconnect("The server sent an invalid move");
+            return;
+        }
+        board.Apply(msg.Args[0]);
+        gameView.ShowMove(msg.Args[0]);
+        gameView.SetTurn(true);
+        SetState(ClientState.MyTurn);
+    }
+
+    // RESIGN_OK, the reply to RESIGN; GAME_END follows
+    void OnResignOk(Message msg) {
+        if (msg.Args.Length != 0 || !IsReplyTo("RESIGN"))
+            Strike("unexpected RESIGN_OK");
     }
 
     // GAME_END winner reason; both players are back in the lobby and ROOMS follows
@@ -191,8 +260,20 @@ public class Session : MonoBehaviour {
             Strike("unexpected GAME_END");
             return;
         }
+        string result = ResultText(msg.Args[0], msg.Args[1]);
+        gameView.ShowResult(result);
+        lobbyView.ShowStatus(result);
+        showingResult = true;
         SetState(ClientState.Lobby);
-        lobbyView.ShowStatus(ResultText(msg.Args[0], msg.Args[1]));
+    }
+
+    // The moved piece must be the opponent's, and it cannot take one of its own
+    bool IsOpponentsMove(string move) {
+        char piece = board.PieceAt(move[0] - 'a', move[1] - '1');
+        char target = board.PieceAt(move[2] - 'a', move[3] - '1');
+        bool opponentWhite = colour == "BLACK";
+        return opponentWhite ? Board.IsWhite(piece) && !Board.IsWhite(target)
+                             : Board.IsBlack(piece) && !Board.IsBlack(target);
     }
 
     // ERR <code>, the reply to any request
@@ -216,7 +297,12 @@ public class Session : MonoBehaviour {
             case "JOIN":
                 lobbyView.ShowError(code == "ROOM_FULL" ? "Room " + requestedRoom + " is full" : "Could not join: " + code);
                 break;
-            // LEAVE gets WRONG_STATE when the game started meanwhile; GAME_START has moved us on already
+            case "MOVE":
+                if (state == ClientState.MyTurn)
+                    gameView.ShowError(code == "ILLEGAL_MOVE" ? "Illegal move" : "Move refused: " + code);
+                break;
+            // LEAVE gets WRONG_STATE when the game started meanwhile, and MOVE or RESIGN when it ended
+            // meanwhile; GAME_START or GAME_END has moved us on already
         }
     }
 
@@ -236,6 +322,7 @@ public class Session : MonoBehaviour {
         pendingRequest = request;
         lobbyView.SetInteractable(request == null);
         waitingView.SetInteractable(request == null);
+        gameView.SetInteractable(request == null);
     }
 
     // True if the reply answers the request we are waiting for; that request is then done
@@ -264,6 +351,7 @@ public class Session : MonoBehaviour {
     void CloseConnection() {
         connection?.Close();
         connection = null;
+        showingResult = false;
         SetPending(null);
         SetState(ClientState.Offline);
         loginView.SetInteractable(true);
@@ -277,12 +365,13 @@ public class Session : MonoBehaviour {
         ShowPanel();
     }
 
-    // One panel per state; the game panel comes with the game slice
+    // One panel per state; after a game the board stays until Back to lobby
     void ShowPanel() {
         bool inGame = state == ClientState.MyTurn || state == ClientState.OpponentTurn;
         loginView.gameObject.SetActive(state == ClientState.Offline || state == ClientState.Connecting || state == ClientState.Login);
-        lobbyView.gameObject.SetActive(state == ClientState.Lobby);
-        waitingView.gameObject.SetActive(state == ClientState.Waiting || inGame);
+        lobbyView.gameObject.SetActive(state == ClientState.Lobby && !showingResult);
+        waitingView.gameObject.SetActive(state == ClientState.Waiting);
+        gameView.gameObject.SetActive(inGame || (state == ClientState.Lobby && showingResult));
     }
 
     string ResultText(string winner, string reason) {

@@ -18,13 +18,6 @@ public class WaitingView : MonoBehaviour {
     public void ShowWaiting(int room) {
         titleText.text = "Room " + room;
         messageText.text = "Waiting for an opponent...";
-        leaveButton.gameObject.SetActive(true);
-    }
-
-    // TODO game slice: the game panel with the board replaces this
-    public void ShowGameStarted(string opponent, string colour) {
-        messageText.text = "Game against " + opponent + " started, you play " + colour.ToLower() + ".\nThe board comes in the next step.";
-        leaveButton.gameObject.SetActive(false);
     }
 
     // false while waiting for a reply
