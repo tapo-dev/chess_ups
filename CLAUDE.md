@@ -26,6 +26,12 @@ The course assignment is in `docs/PozadavkyUPS.pdf` (Czech).
 
 Everything else (Makefiles, devcontainer, docs) is normal work.
 
+**Comments** in code you write follow the developer's style in `server/`: short and plain, added only where they are needed.
+
+- One line above a function saying what it does, if the name does not already say it.
+- Inline notes only for what the code cannot show: a reason, a protocol rule, a surprising API behaviour.
+- Never restate the code, never section banners. In C#, `<summary>` only above classes, and kept short.
+
 ## Layout
 
 | Path | Contents |
@@ -36,7 +42,7 @@ Everything else (Makefiles, devcontainer, docs) is normal work.
 
 The server's modules: `main.cpp` (arguments → `Config`), `network` (listening socket, `send_line`, `read_lines`), `message` (parsing a line, value checks), `server` (the `Server` class: `poll()` loop, clients, rooms, game start and end) and `handlers.cpp` (one method per request). Every request in `docs/protocol.md` (state diagram `docs/state_diagram.drawio.png`) works, but `MOVE` checks only the format and whose turn it is. Chess rules, timeouts and reconnect are part 2, not done yet.
 
-`client/` has one scene, `Assets/Scenes/Main.unity`: uGUI with TextMeshPro, one panel per screen, switched by the client state. Only the Login panel exists (`Assets/Scripts/UI/LoginView.cs`: checks address, port and nick, raises `ConnectRequested`). The networking (`Connection`, `Message`, `Session`) is not written yet.
+`client/` has one scene, `Assets/Scenes/Main.unity`: uGUI with TextMeshPro, one panel per screen, switched by the client state. Only the Login panel exists (`Assets/Scripts/UI/LoginView.cs`: checks address, port and nick, raises `ConnectRequested`). `Net/Connection.cs` (socket on a background thread, lines through a queue), `Net/Message.cs` (parsing and value checks) and `Session.cs` (state, requests, replies, 3 strikes) handle login; lobby and game are next.
 
 Documentation in `docs/` is written in English and kept short: about a classmate's one-page README, with one table rather than several and no design-rationale or scenario chapters. A long, polished spec would not look student-written. Explain the reasoning in chat instead, so the developer can defend it orally.
 
