@@ -3,6 +3,7 @@
 
 #include "message.h"
 #include "server.h"
+#include "chess.h"
 
 // Parses one complete line from the client and passes it to the handler of its opcode
 void Server::handle_line(Client &client, const std::string &line) {
@@ -145,8 +146,8 @@ void Server::handle_leave(Client &client, const Message &msg) {
     remove_from_room(client);
 }
 
-// MOVE m, in a game on the player's turn: MOVE_OK to the mover, OPPONENT_MOVED m to the opponent
-// TODO: currently only checks format, not if the move is actually legal
+// MOVE m, in a game on the player's turn: MOVE_OK to the mover, OPPONENT_MOVED m to the opponent,
+// then GAME_END if the opponent has no legal move left
 void Server::handle_move(Client &client, const Message &msg) {
     if (msg.args.size() != 1) {
         send_error(client, ERR_BAD_MESSAGE, true);
@@ -164,18 +165,33 @@ void Server::handle_move(Client &client, const Message &msg) {
     }
 
     Room &room = rooms[client.room];
-    bool is_white = (client.nick == room.white);
-    if (is_white != room.white_to_move) { // not this player's turn
+    bool mover_is_white = (client.nick == room.white);
+    if (mover_is_white != room.board.white_to_move) { // not this player's turn
         send_error(client, ERR_WRONG_STATE, true);
         return;
     }
 
+    Square from{move[0] - 'a', move[1] - '1'};
+    Square to{move[2] - 'a', move[3] - '1'};
+    if (!is_legal(room.board, from, to)) {
+        send_error(client, ERR_ILLEGAL_MOVE, true);
+        return;
+    }
+    make_move(room.board, from, to);
+
     send_to(client, "MOVE_OK");
-    Client *opponent = find_client(is_white ? room.black : room.white);
+    Client *opponent = find_client(mover_is_white ? room.black : room.white);
     if (opponent != nullptr) {
         send_to(*opponent, "OPPONENT_MOVED " + move);
     }
-    room.white_to_move = !room.white_to_move;
+
+    if (!has_any_legal_move(room.board)) {
+        if (in_check(room.board, room.board.white_to_move)) {
+            end_game(room, mover_is_white ? "WHITE" : "BLACK", "CHECKMATE");
+        } else {
+            end_game(room, "DRAW", "STALEMATE");
+        }
+    }
 }
 
 // RESIGN, in a game on either player's turn:

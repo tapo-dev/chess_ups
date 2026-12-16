@@ -9,6 +9,7 @@
 #include <unistd.h>     // close
 #include <poll.h>       // poll
 
+#include "chess.h"
 #include "network.h"
 #include "server.h"
 #include "message.h"
@@ -146,6 +147,7 @@ void Server::start_game(Room &room) {
         set_state(*black, State::IN_GAME);
         send_to(*black, "GAME_START BLACK " + room.white);
     }
+    set_start_pos(room.board);
 }
 
 void Server::end_game(Room &room, const std::string &winner, const std::string &reason) {
@@ -170,7 +172,6 @@ void Server::end_game(Room &room, const std::string &winner, const std::string &
     room.white.clear();
     room.black.clear();
 
-    room.white_to_move = true;
     broadcast_rooms(); // after the state change, so both players get the room list too
 }
 
@@ -182,7 +183,7 @@ void Server::remove_from_room(Client &client) {
         return; // not in a room
     }
     Room &room = rooms[client.room];
-    bool is_white = (room.white == client.nick);
+    bool leaving_is_white = (room.white == client.nick);
     bool is_black = (room.black == client.nick);
 
     // the client leaves first, so after LEAVE the broadcast below reaches it too;
@@ -192,15 +193,15 @@ void Server::remove_from_room(Client &client) {
         set_state(client, State::LOBBY);
     }
 
-    if (is_white && room.black.empty()) {
+    if (leaving_is_white && room.black.empty()) {
         // alone in the room (a waiting player is always white): free the seat
         room.white.clear();
         broadcast_rooms();
         return;
     }
-    if (is_white || is_black) {
+    if (leaving_is_white || is_black) {
         // in a game, or someone joined in this pass: the opponent wins
-        end_game(room, is_white ? "BLACK" : "WHITE", "OPPONENT_LEFT");
+        end_game(room, leaving_is_white ? "BLACK" : "WHITE", "OPPONENT_LEFT");
         return;
     }
     // neither seat is this client's anymore: the game already ended in this pass

@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "message.h"
+#include "chess.h"
 
 enum class State {
     LOGIN,
@@ -26,7 +27,7 @@ struct Client {
 
 struct Room {
     std::string white, black;
-    bool white_to_move = true;
+    Board board;
 };
 
 struct Config {
