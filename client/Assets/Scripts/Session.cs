@@ -83,7 +83,7 @@ public class Session : MonoBehaviour {
     }
 
     void OnMoveRequested(string move) {
-        if (state != ClientState.MyTurn || pendingRequest != null || !Message.IsValidMove(move))
+        if (state != ClientState.MyTurn || pendingRequest != null || !Message.IsValidMove(move) || !board.IsLegal(move))
             return;
         pendingMove = move;
         gameView.ShowStatus("");
@@ -236,7 +236,7 @@ public class Session : MonoBehaviour {
             return;
         }
         // the server has already passed the turn to us, so a bad move cannot just be ignored
-        if (msg.Args.Length != 1 || !Message.IsValidMove(msg.Args[0]) || !IsOpponentsMove(msg.Args[0])) {
+        if (msg.Args.Length != 1 || !Message.IsValidMove(msg.Args[0]) || !board.IsLegal(msg.Args[0])) {
             Debug.LogWarning("[net] invalid move from server: " + Message.Printable(string.Join(" ", msg.Args)));
             Disconnect("The server sent an invalid move");
             return;
@@ -265,15 +265,6 @@ public class Session : MonoBehaviour {
         lobbyView.ShowStatus(result);
         showingResult = true;
         SetState(ClientState.Lobby);
-    }
-
-    // The moved piece must be the opponent's, and it cannot take one of its own
-    bool IsOpponentsMove(string move) {
-        char piece = board.PieceAt(move[0] - 'a', move[1] - '1');
-        char target = board.PieceAt(move[2] - 'a', move[3] - '1');
-        bool opponentWhite = colour == "BLACK";
-        return opponentWhite ? Board.IsWhite(piece) && !Board.IsWhite(target)
-                             : Board.IsBlack(piece) && !Board.IsBlack(target);
     }
 
     // ERR <code>, the reply to any request

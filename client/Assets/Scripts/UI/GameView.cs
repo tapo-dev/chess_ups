@@ -18,11 +18,14 @@ public class GameView : MonoBehaviour {
     [SerializeField] Button resignButton;
     [SerializeField] Button backButton; // shown instead of Resign once the game is over
     [SerializeField] Sprite[] pieceSprites; // in the order of PieceLetters
+    [SerializeField] Sprite dotSprite; // round marker on the squares the selected piece can go to
 
     [SerializeField] Color lightColor = new Color32(0xEE, 0xEE, 0xD2, 0xFF);
     [SerializeField] Color darkColor = new Color32(0x76, 0x96, 0x56, 0xFF);
     [SerializeField] Color selectedColor = new Color32(0xF6, 0xF6, 0x69, 0xFF);
     [SerializeField] Color lastMoveColor = new Color32(0xBA, 0xCA, 0x2B, 0xFF);
+    [SerializeField] Color checkColor = new Color32(0xE0, 0x5A, 0x4F, 0xFF);
+    [SerializeField] Color dotColor = new Color32(0x00, 0x00, 0x00, 0x40);
     [SerializeField] Color myTurnColor = new Color32(0x8F, 0xD1, 0x6A, 0xFF);
     [SerializeField] Color infoColor = new Color32(0xAE, 0xB4, 0xBE, 0xFF);
     [SerializeField] Color errorColor = new Color32(0xF2, 0x77, 0x7A, 0xFF);
@@ -34,6 +37,7 @@ public class GameView : MonoBehaviour {
     // indexed by position in the grid (row by row from the top left), not by square
     readonly Image[] squareImages = new Image[64];
     readonly Image[] pieceImages = new Image[64];
+    readonly Image[] dotImages = new Image[64];
 
     Board board;
     bool playWhite;
@@ -65,6 +69,17 @@ public class GameView : MonoBehaviour {
             pieceImages[i] = piece.GetComponent<Image>();
             pieceImages[i].preserveAspect = true; // the sprites are not square
             pieceImages[i].raycastTarget = false;
+
+            var dot = new GameObject("Dot", typeof(RectTransform), typeof(Image));
+            dot.transform.SetParent(square.transform, false);
+            var dotRt = (RectTransform)dot.transform;
+            dotRt.anchorMin = new Vector2(0.35f, 0.35f);
+            dotRt.anchorMax = new Vector2(0.65f, 0.65f);
+            dotRt.offsetMin = dotRt.offsetMax = Vector2.zero;
+            dotImages[i] = dot.GetComponent<Image>();
+            dotImages[i].sprite = dotSprite;
+            dotImages[i].color = dotColor;
+            dotImages[i].raycastTarget = false;
         }
     }
 
@@ -102,7 +117,7 @@ public class GameView : MonoBehaviour {
 
     public void SetTurn(bool mine) {
         myTurn = mine;
-        turnText.text = mine ? "Your turn" : opponent + "'s turn";
+        turnText.text = mine ? (board.InCheck(playWhite) ? "Check! Your turn" : "Your turn") : opponent + "'s turn";
         turnText.color = mine ? myTurnColor : infoColor;
         if (!mine)
             selected = -1;
@@ -141,20 +156,29 @@ public class GameView : MonoBehaviour {
         bool own = playWhite ? Board.IsWhite(piece) : Board.IsBlack(piece);
         if (own) {
             selected = selected == square ? -1 : square; // a second click on it unselects
+            ShowStatus("");
             Redraw();
             return;
         }
         if (selected < 0)
             return;
+        // the same rules as the server, so an illegal move is never sent
+        if (!board.IsLegal(ToSquare(selected), ToSquare(square))) {
+            ShowError("Illegal move");
+            return;
+        }
         string move = SquareName(selected) + SquareName(square);
         selected = -1;
         Redraw();
         MoveRequested?.Invoke(move);
     }
 
+    static Square ToSquare(int square) => new Square(square % 8, square / 8);
+
     void Redraw() {
         if (board == null)
             return;
+        char kingInCheck = board.InCheck(board.WhiteToMove) ? (board.WhiteToMove ? 'K' : 'k') : Board.Empty;
         for (int i = 0; i < 64; i++) {
             int square = SquareAt(i);
             int file = square % 8, rank = square / 8;
@@ -162,9 +186,12 @@ public class GameView : MonoBehaviour {
             string name = SquareName(square);
             if (lastMove != null && (lastMove.StartsWith(name) || lastMove.EndsWith(name)))
                 colour = Color.Lerp(colour, lastMoveColor, 0.5f);
+            if (kingInCheck != Board.Empty && board.PieceAt(file, rank) == kingInCheck)
+                colour = checkColor;
             if (square == selected)
                 colour = selectedColor;
             squareImages[i].color = colour;
+            dotImages[i].enabled = selected >= 0 && board.IsLegal(ToSquare(selected), ToSquare(square));
 
             int sprite = PieceLetters.IndexOf(board.PieceAt(file, rank));
             pieceImages[i].enabled = sprite >= 0;
