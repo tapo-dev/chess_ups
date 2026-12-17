@@ -22,17 +22,17 @@ bool send_line(int fd, const std::string &text) {
 
 // Reads what is waiting on the socket and moves every complete line
 // from the clients buffer to lines
-// Returns false if the client throws an error or closes
-bool read_lines(int skt, std::string &inbuf, std::vector<std::string> &lines) {
+// Returns CLOSED when the connection is closed or broken, TOO_LONG for a line over the limit
+ReadResult read_lines(int skt, std::string &inbuf, std::vector<std::string> &lines) {
     char buffer[1024];
     ssize_t size_received = recv(skt, buffer, sizeof(buffer), 0);
     // Either error or client closed the connection
     if (size_received < 0) {
         perror("recv");
-        return false;
+        return ReadResult::CLOSED;
     }
     if (size_received == 0) {
-        return false;
+        return ReadResult::CLOSED;
     }
 
     inbuf.append(buffer, size_received);
@@ -43,7 +43,7 @@ bool read_lines(int skt, std::string &inbuf, std::vector<std::string> &lines) {
         if (line_end > MAX_LINE_LENGTH) {
             std::cerr << "Line too long (socket " << skt << ")\n";
             send_line(skt, "ERR BAD_MESSAGE");
-            return false;
+            return ReadResult::TOO_LONG;
         }
         lines.push_back(inbuf.substr(0, line_end));
         inbuf.erase(0, line_end + 1);
@@ -53,10 +53,10 @@ bool read_lines(int skt, std::string &inbuf, std::vector<std::string> &lines) {
     if (inbuf.size() > MAX_LINE_LENGTH) {
         std::cerr << "Line too long (socket " << skt << ")\n";
         send_line(skt, "ERR BAD_MESSAGE");
-        return false;
+        return ReadResult::TOO_LONG;
     }
 
-    return true;
+    return ReadResult::OK;
 }
 
 int create_listen_socket(const std::string &address, int port) {

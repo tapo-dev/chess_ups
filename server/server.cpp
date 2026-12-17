@@ -16,12 +16,22 @@
 #include "server.h"
 #include "message.h"
 
+// The client sends PING every 3 s, so this is about 3 missed PINGs
+const std::chrono::seconds CLIENT_TIMEOUT(10);
+// How long a player who lost the connection keeps the seat in a game
+const std::chrono::seconds OFFLINE_SEAT_TIMEOUT(60);
+
 bool Server::accept_client() {
     // accept a connection from a client
     int client_skt = accept(listen_fd, NULL, NULL);
     if (client_skt < 0) {
         perror("accept");
         std::cerr << "Accepting client failed\n";
+        // out of descriptors: the connection stays queued and poll would report it again at once,
+        // so the loop would spin; stop listening for a second instead
+        if (errno == EMFILE || errno == ENFILE) {
+            accept_paused_until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        }
         return false;
     }
 
@@ -36,9 +46,13 @@ bool Server::accept_client() {
 
 void Server::read_from_client(Client &client) {
     std::vector<std::string> lines;
-    // false = connection closed, broken, or a line too long
-    if (!read_lines(client.fd, client.inbuf, lines)) {
-        client.closing = true;
+    ReadResult result = read_lines(client.fd, client.inbuf, lines);
+    if (result == ReadResult::CLOSED) {
+        mark_lost(client);
+        return;
+    }
+    if (result == ReadResult::TOO_LONG) {
+        client.closing = true; // invalid input: the player is removed, not kept as offline
         return;
     }
     // any data counts, even an unfinished line
@@ -80,7 +94,7 @@ void Server::send_to(Client &client, const std::string &text) {
     // what we send; either way the client cannot be used anymore
     if (!send_line(client.fd, text)) {
         std::cerr << "Sending to socket " << client.fd << " failed\n";
-        client.closing = true;
+        mark_lost(client);
     }
 }
 
@@ -105,6 +119,11 @@ bool Server::is_server_full() {
     int logged_in = std::count_if(clients.begin(), clients.end(), [](const auto& entry) {
         return entry.second.state != State::LOGIN && !entry.second.closing;
     });
+    // an offline player keeps a place until the seat expires, so returning never goes over the limit
+    for (const Room &room : rooms) {
+        logged_in += room.white_offline ? 1 : 0;
+        logged_in += room.black_offline ? 1 : 0;
+    }
     return logged_in >= config.max_players;
 }
 
@@ -176,6 +195,8 @@ void Server::end_game(Room &room, const std::string &winner, const std::string &
 
     room.white.clear();
     room.black.clear();
+    room.white_offline = false;
+    room.black_offline = false;
 
     broadcast_rooms(); // after the state change, so both players get the room list too
 }
@@ -190,6 +211,29 @@ void Server::remove_from_room(Client &client) {
     Room &room = rooms[client.room];
     bool leaving_is_white = (room.white == client.nick);
     bool is_black = (room.black == client.nick);
+    bool game_running = !room.white.empty() && !room.black.empty();
+
+    if (client.lost && game_running && (leaving_is_white || is_black)) {
+        // an outage, not leaving: the seat stays taken and the game waits for the player
+        std::cout << client.nick << " is offline, game in room " << client.room << " waits\n";
+        client.room = -1;
+        std::string opponent_nick;
+        if (leaving_is_white) {
+            room.white_offline = true;
+            room.white_offline_since = std::chrono::steady_clock::now();
+            opponent_nick = room.black;
+        } else {
+            room.black_offline = true;
+            room.black_offline_since = std::chrono::steady_clock::now();
+            opponent_nick = room.white;
+        }
+        // nullptr if the opponent is offline too
+        Client *opponent = find_client(opponent_nick);
+        if (opponent != nullptr) {
+            send_to(*opponent, "OPPONENT_OFFLINE");
+        }
+        return;
+    }
 
     // the client leaves first, so after LEAVE the broadcast below reaches it too;
     // with room = -1, a second call (re-login, then the sweep) does nothing
@@ -212,6 +256,11 @@ void Server::remove_from_room(Client &client) {
     // neither seat is this client's anymore: the game already ended in this pass
 }
 
+void Server::mark_lost(Client &client) {
+    client.closing = true;
+    client.lost = true;
+}
+
 void Server::check_timeouts() {
     auto now = std::chrono::steady_clock::now();
     for (auto &[fd, client] : clients) {
@@ -221,7 +270,60 @@ void Server::check_timeouts() {
         if (now - client.last_heard > CLIENT_TIMEOUT) {
             std::cout << "Timeout (socket " << fd << ", nick "
                       << (client.nick.empty() ? "-" : client.nick) << ")\n";
-            client.closing = true;
+            mark_lost(client);
+        }
+    }
+
+    for (int i = 0; i < config.room_count; i++) {
+        Room &room = rooms[i];
+        if (room.white_offline && now - room.white_offline_since > OFFLINE_SEAT_TIMEOUT) {
+            std::cout << room.white << " did not come back, seat in room " << i << " expired\n";
+            end_game(room, "BLACK", "OPPONENT_LEFT");
+        } else if (room.black_offline && now - room.black_offline_since > OFFLINE_SEAT_TIMEOUT) {
+            std::cout << room.black << " did not come back, seat in room " << i << " expired\n";
+            end_game(room, "WHITE", "OPPONENT_LEFT");
+        }
+    }
+}
+
+int Server::find_game_seat(const std::string &nick) {
+    for (int i = 0; i < config.room_count; i++) {
+        const Room &room = rooms[i];
+        if (room.white.empty() || room.black.empty()) {
+            continue; // no game here
+        }
+        if (room.white == nick || room.black == nick) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+void Server::return_to_game(Client &client, int room_num) {
+    Room &room = rooms[room_num];
+    bool is_white_seat = (room.white == client.nick);
+    bool was_offline = is_white_seat ? room.white_offline : room.black_offline;
+    const std::string &opponent_nick = is_white_seat ? room.black : room.white;
+    bool opponent_offline = is_white_seat ? room.black_offline : room.white_offline;
+
+    if (is_white_seat) {
+        room.white_offline = false;
+    } else {
+        room.black_offline = false;
+    }
+    client.room = room_num;
+    std::cout << client.nick << " is back in the game in room " << room_num << "\n";
+
+    send_to(client, "LOGIN_OK GAME");
+    set_state(client, State::IN_GAME);
+    send_to(client, std::string("GAME_STATE ") + (is_white_seat ? "WHITE " : "BLACK ") + opponent_nick
+                    + (opponent_offline ? " OFFLINE " : " ONLINE ") + to_fen(room.board));
+
+    // the opponent was told OPPONENT_OFFLINE only if the seat really went offline
+    if (was_offline) {
+        Client *opponent = find_client(opponent_nick);
+        if (opponent != nullptr) {
+            send_to(*opponent, "OPPONENT_ONLINE");
         }
     }
 }
@@ -240,7 +342,9 @@ bool Server::run() {
     while (1) {
         // Clear fds and then refill
         fds.clear();
-        fds.push_back({listen_fd, POLLIN, 0}); // listening socket
+        if (std::chrono::steady_clock::now() >= accept_paused_until) {
+            fds.push_back({listen_fd, POLLIN, 0}); // listening socket
+        }
         for (auto &[fd, client] : clients) {
             fds.push_back({fd, POLLIN, 0});
         }
@@ -281,7 +385,7 @@ bool Server::run() {
             if (entry.revents & POLLIN) {
                 read_from_client(client);
             } else if (entry.revents & (POLLHUP | POLLERR | POLLNVAL)) {
-                client.closing = true;
+                mark_lost(client);
             }
         }
 

@@ -1,8 +1,11 @@
 #pragma once
 
+#include <string>
+
 struct Board {
     char squares[8][8] = {}; // [file][rank], 0-7 each: a1 is [0][0], h8 is [7][7]
     bool white_to_move = true;
+    int fullmove = 1; // FEN move number: starts at 1, goes up after every black move
 };
 
 struct Square {
@@ -31,3 +34,6 @@ bool is_legal(const Board &board, Square from, Square to);
 
 // False means the game is over: checkmate if the side to move is in check, stalemate otherwise
 bool has_any_legal_move(const Board &board);
+
+// The position as FEN
+std::string to_fen(const Board &board);

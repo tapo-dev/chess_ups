@@ -47,7 +47,8 @@ void Server::handle_ping(Client &client, const Message &msg) {
     send_to(client, "PONG");
 }
 
-// LOGIN <nick>; in LOGIN state checks for relogin; if everything ok, change state to LOBBY
+// LOGIN <nick>, before login: to the lobby, or back into the game when the nick has a seat in one;
+// the same nick still connected is replaced
 void Server::handle_login(Client &client, const Message &msg) {
     if (msg.args.size() != 1) { 
         send_error(client, ERR_BAD_MESSAGE, true);
@@ -64,21 +65,37 @@ void Server::handle_login(Client &client, const Message &msg) {
         return;
     }
     
-    // a re-login replaces a player, so only a new nick can hit the player limit
+    // a re-login replaces a player and a returning player has a place kept,
+    // so only a new nick can hit the player limit
     Client *old = find_client(nick);
-    if (old == nullptr && is_server_full()) {
+    int seat_room = find_game_seat(nick);
+    if (old == nullptr && seat_room == -1 && is_server_full()) {
         send_error(client, ERR_SERVER_FULL, false);
         client.closing = true;
         return;
     }
 
+    if (seat_room != -1) {
+        // the game goes on with this connection: older ones of this nick (still connected, or lost
+        // in this pass and not swept yet) must not give up the seat or mark it offline when removed
+        for (auto &[fd, other] : clients) {
+            if (other.nick == nick) {
+                other.room = -1;
+            }
+        }
+    }
     if (old != nullptr) { // the same nick is online: the new connection replaces the old one
         std::cout << nick << " (fd " << old->fd << ") replaced by fd " << client.fd << "\n";
         old->closing = true;
         remove_from_room(*old);
     }
-    send_to(client, "LOGIN_OK LOBBY");
+
     client.nick = nick;
+    if (seat_room != -1) {
+        return_to_game(client, seat_room);
+        return;
+    }
+    send_to(client, "LOGIN_OK LOBBY");
     set_state(client, State::LOBBY);
 }
 

@@ -1,4 +1,5 @@
 #include <cctype>
+#include <string>
 #include <cstdlib>
 
 #include "chess.h"
@@ -22,6 +23,7 @@ void set_start_pos(Board &board) {
     }
 
     board.white_to_move = true;
+    board.fullmove = 1;
 }
 
 bool is_white(char c) { return c >= 'A' && c <= 'Z'; }
@@ -45,6 +47,9 @@ void make_move(Board &board, Square from, Square to) {
 
     target = piece;
 
+    if (!board.white_to_move) {
+        board.fullmove++;
+    }
     board.white_to_move = !board.white_to_move;
 }
 
@@ -171,4 +176,33 @@ bool has_any_legal_move(const Board &board) {
         }
     }
     return false;
+}
+
+std::string to_fen(const Board &board) {
+    std::string fen;
+    for (int rank = 7; rank >= 0; rank--) { // FEN starts with rank 8
+        int empty = 0;
+        for (int file = 0; file < 8; file++) {
+            char c = board.squares[file][rank];
+            if (c == '.') {
+                empty++;
+                continue;
+            }
+            if (empty > 0) {
+                fen += std::to_string(empty);
+                empty = 0;
+            }
+            fen += c;
+        }
+        if (empty > 0) {
+            fen += std::to_string(empty);
+        }
+        if (rank > 0) {
+            fen += '/';
+        }
+    }
+    // no castling, no en passant; the half-move clock is only for the 50-move rule, which we do not have
+    fen += board.white_to_move ? " w" : " b";
+    fen += " - - 0 " + std::to_string(board.fullmove);
+    return fen;
 }
