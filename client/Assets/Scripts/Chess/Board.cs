@@ -53,6 +53,16 @@ public class Board {
                 return false;
         }
 
+        int whiteKings = 0, blackKings = 0;
+        foreach (char c in parsed) {
+            if (c == 'K')
+                whiteKings++;
+            else if (c == 'k')
+                blackKings++;
+        }
+        if (whiteKings != 1 || blackKings != 1) // InCheck needs exactly one king of each colour
+            return false;
+
         System.Array.Copy(parsed, squares, 64);
         WhiteToMove = fields[1] == "w";
         return true;

@@ -4,27 +4,47 @@ public enum ClientState { Offline, Connecting, Login, Lobby, Waiting, MyTurn, Op
 
 /// <summary>
 /// Owns the connection and the client state: sends the requests, handles every line from the
-/// server and tells the panels what to show. Everything here runs on the main thread.
+/// server and tells the panels what to show. Keeps the connection alive with PING and gets
+/// back in after an outage. Everything here runs on the main thread.
 /// </summary>
 public class Session : MonoBehaviour {
     const int MaxStrikes = 3;
+    const float PingInterval = 3f;
+    const float SilenceLimit = 6f;     // nothing from the server for this long: it is unreachable
+    const float ReconnectWindow = 60f; // as long as the server keeps our seat in a game
+    const float RetryDelay = 2f;       // pause after a failed reconnect attempt
 
     [SerializeField] LoginView loginView;
     [SerializeField] LobbyView lobbyView;
     [SerializeField] WaitingView waitingView;
     [SerializeField] GameView gameView;
+    [SerializeField] ConnectionBanner banner;
 
     Connection connection;
     ClientState state = ClientState.Offline;
+    string host;
+    int port;
     string nick;
-    string pendingRequest; // opcode of the request waiting for its reply, null if none
-    int requestedRoom;     // room of the last JOIN, to check JOIN_OK
-    string colour;         // WHITE or BLACK in the current game
+    string pendingRequest;  // opcode of the request waiting for its reply, null if none
+    int requestedRoom;      // room of the last JOIN, to check JOIN_OK
+    string colour;          // WHITE or BLACK in the current game
     string opponent;
+    bool opponentOnline;
     Board board;
-    string pendingMove;    // the move of the last MOVE, applied on MOVE_OK
-    bool showingResult;    // game over, the final board stays until Back to lobby
-    int strikes;           // invalid messages from the server, like the server counts them for clients
+    string pendingMove;     // the move of the last MOVE, applied on MOVE_OK
+    bool showingResult;     // game over, the final board stays until Back to lobby
+    bool awaitingGameState; // LOGIN_OK GAME came, GAME_STATE follows
+    int strikes;            // invalid messages from the server, like the server counts them for clients
+
+    // times are Time.realtimeSinceStartup
+    float lastReceived;
+    float nextPing;
+    int pingsInFlight;      // PINGs sent and not answered yet
+
+    bool reconnecting;      // the connection was lost after login and we are trying to get back
+    float reconnectUntil;
+    float nextAttempt;
+    ClientState stateBeforeOutage; // its panel stays on screen while reconnecting
 
     void Awake() {
         loginView.ConnectRequested += OnConnectRequested;
@@ -37,6 +57,7 @@ public class Session : MonoBehaviour {
     }
 
     void Start() {
+        banner.Hide();
         ShowPanel();
     }
 
@@ -45,16 +66,31 @@ public class Session : MonoBehaviour {
     }
 
     void Update() {
-        // connection != null: Disconnect() in the middle of the loop drops it
+        // connection != null: a disconnect in the middle of the loop drops it
         while (connection != null && connection.TryDequeue(out NetEvent ev))
             HandleEvent(ev);
+
+        float now = Time.realtimeSinceStartup;
+        if (IsConnected()) {
+            if (now - lastReceived > SilenceLimit) {
+                ConnectionLost("Server does not respond");
+            } else if (now >= nextPing) {
+                // PING may go while a request waits for its reply
+                connection.Send("PING");
+                pingsInFlight++;
+                nextPing = now + PingInterval;
+            }
+        }
+        if (reconnecting)
+            UpdateReconnect(now);
     }
 
-    void OnConnectRequested(string host, int port, string nickname) {
+    void OnConnectRequested(string address, int portNumber, string nickname) {
         if (state != ClientState.Offline)
             return;
+        host = address;
+        port = portNumber;
         nick = nickname;
-        strikes = 0;
         connection = new Connection();
         connection.Connect(host, port);
         SetState(ClientState.Connecting);
@@ -91,8 +127,7 @@ public class Session : MonoBehaviour {
     }
 
     void OnResignRequested() {
-        bool inGame = state == ClientState.MyTurn || state == ClientState.OpponentTurn;
-        if (!inGame || pendingRequest != null)
+        if (!InGame(state) || pendingRequest != null)
             return;
         SendRequest("RESIGN");
     }
@@ -105,15 +140,22 @@ public class Session : MonoBehaviour {
     void HandleEvent(NetEvent ev) {
         switch (ev.Kind) {
             case NetEventKind.Connected:
+                // the silence limit counts from now
+                lastReceived = Time.realtimeSinceStartup;
+                nextPing = lastReceived + PingInterval;
+                pingsInFlight = 0;
+                strikes = 0; // counted per connection, like on the server
                 SetState(ClientState.Login);
-                loginView.ShowStatus("Logging in...");
+                if (!reconnecting)
+                    loginView.ShowStatus("Logging in...");
                 SendRequest("LOGIN " + nick);
                 break;
             case NetEventKind.ConnectFailed:
             case NetEventKind.Lost:
-                Disconnect(ev.Text);
+                ConnectionLost(ev.Text);
                 break;
             case NetEventKind.Line:
+                lastReceived = Time.realtimeSinceStartup; // any line shows the server is alive
                 HandleLine(ev.Text);
                 break;
         }
@@ -121,13 +163,16 @@ public class Session : MonoBehaviour {
 
     // Parses one line from the server and passes it to the handler of its opcode
     void HandleLine(string line) {
-        Debug.Log("[net] <- " + Message.Printable(line));
+        if (line != "PONG") // one every 3 s would bury the rest of the log
+            Log.Info("[net] <- " + Message.Printable(line));
         if (!Message.TryParse(line, out Message msg)) {
             Strike("not a valid message");
             return;
         }
         switch (msg.Opcode) {
+            case "PONG": OnPong(msg); break;
             case "LOGIN_OK": OnLoginOk(msg); break;
+            case "GAME_STATE": OnGameState(msg); break;
             case "ROOMS": OnRooms(msg); break;
             case "JOIN_OK": OnJoinOk(msg); break;
             case "LEAVE_OK": OnLeaveOk(msg); break;
@@ -135,11 +180,22 @@ public class Session : MonoBehaviour {
             case "GAME_START": OnGameStart(msg); break;
             case "MOVE_OK": OnMoveOk(msg); break;
             case "OPPONENT_MOVED": OnOpponentMoved(msg); break;
+            case "OPPONENT_OFFLINE": OnOpponentStatus(msg, false); break;
+            case "OPPONENT_ONLINE": OnOpponentStatus(msg, true); break;
             case "RESIGN_OK": OnResignOk(msg); break;
             case "GAME_END": OnGameEnd(msg); break;
             case "ERR": OnErr(msg); break;
             default: Strike("unknown or unexpected opcode " + msg.Opcode); break;
         }
+    }
+
+    // PONG, the reply to PING
+    void OnPong(Message msg) {
+        if (msg.Args.Length != 0 || pingsInFlight == 0) {
+            Strike("unexpected PONG");
+            return;
+        }
+        pingsInFlight--;
     }
 
     // LOGIN_OK LOBBY or LOGIN_OK GAME, the reply to LOGIN
@@ -149,15 +205,58 @@ public class Session : MonoBehaviour {
             return;
         }
         if (msg.Args[0] == "GAME") {
-            // TODO part 2: back in a running game after an outage, GAME_STATE follows
-            Disconnect("Returning to a running game is not supported yet");
+            awaitingGameState = true; // we still have a seat in a running game
             return;
         }
+
+        bool wasAway = reconnecting;
+        StopReconnecting();
         SetState(ClientState.Lobby);
         lobbyView.SetNick(nick);
         lobbyView.ShowRooms(new RoomInfo[0]);
-        lobbyView.ShowStatus("");
+        // after an outage the server forgets a player who was not in a game
+        if (!wasAway)
+            lobbyView.ShowStatus("");
+        else if (InGame(stateBeforeOutage))
+            lobbyView.ShowError("The game ended while you were away");
+        else if (stateBeforeOutage == ClientState.Waiting)
+            lobbyView.ShowError("You lost your place in room " + requestedRoom);
+        else if (!showingResult)
+            lobbyView.ShowStatus("Reconnected");
         SendRequest("LIST");
+    }
+
+    // GAME_STATE colour opponent ONLINE|OFFLINE fen (6 fields), after LOGIN_OK GAME
+    void OnGameState(Message msg) {
+        if (!awaitingGameState) {
+            Strike("unexpected GAME_STATE");
+            return;
+        }
+        awaitingGameState = false;
+        var restored = new Board();
+        if (msg.Args.Length != 9 || !Message.IsColour(msg.Args[0]) || !Message.IsValidNick(msg.Args[1])
+                || msg.Args[1] == nick || !Message.IsOnlineFlag(msg.Args[2])
+                || !restored.TryLoadFen(string.Join(" ", msg.Args, 3, 6))) {
+            // the server sends nothing else after LOGIN_OK GAME, so we cannot go on
+            Disconnect("The server sent an invalid game state");
+            return;
+        }
+        colour = msg.Args[0];
+        opponent = msg.Args[1];
+        opponentOnline = msg.Args[2] == "ONLINE";
+        board = restored;
+        showingResult = false;
+        bool white = colour == "WHITE";
+        bool myTurn = board.WhiteToMove == white;
+
+        StopReconnecting();
+        SetState(myTurn ? ClientState.MyTurn : ClientState.OpponentTurn); // first, so GameView.Awake has made the squares
+        gameView.StartGame(board, nick, opponent, white);
+        gameView.SetTurn(myTurn);
+        if (opponentOnline)
+            gameView.ShowStatus("Back in the game");
+        else
+            gameView.SetOpponentOnline(false);
     }
 
     // ROOMS count entry..., the reply to LIST, and also sent by itself whenever a room changes
@@ -210,6 +309,7 @@ public class Session : MonoBehaviour {
         }
         colour = msg.Args[0];
         opponent = msg.Args[1];
+        opponentOnline = true;
         bool white = colour == "WHITE";
         board = new Board();
         SetState(white ? ClientState.MyTurn : ClientState.OpponentTurn); // first, so GameView.Awake has made the squares
@@ -237,7 +337,7 @@ public class Session : MonoBehaviour {
         }
         // the server has already passed the turn to us, so a bad move cannot just be ignored
         if (msg.Args.Length != 1 || !Message.IsValidMove(msg.Args[0]) || !board.IsLegal(msg.Args[0])) {
-            Debug.LogWarning("[net] invalid move from server: " + Message.Printable(string.Join(" ", msg.Args)));
+            Log.Warning("[net] invalid move from server: " + Message.Printable(string.Join(" ", msg.Args)));
             Disconnect("The server sent an invalid move");
             return;
         }
@@ -245,6 +345,16 @@ public class Session : MonoBehaviour {
         gameView.ShowMove(msg.Args[0]);
         gameView.SetTurn(true);
         SetState(ClientState.MyTurn);
+    }
+
+    // OPPONENT_OFFLINE or OPPONENT_ONLINE, in a game when the opponent's connection is lost or back
+    void OnOpponentStatus(Message msg, bool online) {
+        if (!InGame(state) || msg.Args.Length != 0 || online == opponentOnline) {
+            Strike("unexpected " + msg.Opcode);
+            return;
+        }
+        opponentOnline = online;
+        gameView.SetOpponentOnline(online);
     }
 
     // RESIGN_OK, the reply to RESIGN; GAME_END follows
@@ -255,8 +365,7 @@ public class Session : MonoBehaviour {
 
     // GAME_END winner reason; both players are back in the lobby and ROOMS follows
     void OnGameEnd(Message msg) {
-        bool inGame = state == ClientState.MyTurn || state == ClientState.OpponentTurn;
-        if (!inGame || msg.Args.Length != 2 || !Message.IsWinner(msg.Args[0]) || !Message.IsReason(msg.Args[1])) {
+        if (!InGame(state) || msg.Args.Length != 2 || !Message.IsWinner(msg.Args[0]) || !Message.IsReason(msg.Args[1])) {
             Strike("unexpected GAME_END");
             return;
         }
@@ -276,11 +385,11 @@ public class Session : MonoBehaviour {
         string request = pendingRequest;
         string code = msg.Args[0];
         SetPending(null);
-        Debug.LogWarning("[net] " + request + " refused: " + code);
+        Log.Warning("[net] " + request + " refused: " + code);
 
         switch (request) {
             case "LOGIN":
-                // the player can fix the nick and connect again
+                // also ends a reconnect: the player can fix the nick and connect again
                 Disconnect(code == "SERVER_FULL" ? "The server is full"
                          : code == "INVALID_NICK" ? "The server refused the nickname"
                          : "Login failed: " + code);
@@ -300,20 +409,25 @@ public class Session : MonoBehaviour {
     // Sends a request; the next one may go only after its reply
     void SendRequest(string line) {
         if (pendingRequest != null) {
-            Debug.LogError("[net] " + line + " not sent, still waiting for the reply to " + pendingRequest);
+            Log.Error("[net] " + line + " not sent, still waiting for the reply to " + pendingRequest);
             return;
         }
         SetPending(line.Split(' ')[0]);
-        Debug.Log("[net] -> " + line);
+        Log.Info("[net] -> " + line);
         connection.Send(line);
     }
 
-    // The buttons are locked while a request waits for its reply
     void SetPending(string request) {
         pendingRequest = request;
-        lobbyView.SetInteractable(request == null);
-        waitingView.SetInteractable(request == null);
-        gameView.SetInteractable(request == null);
+        UpdateInteractable();
+    }
+
+    // The buttons are locked while a request waits for its reply and while reconnecting
+    void UpdateInteractable() {
+        bool free = pendingRequest == null && !reconnecting;
+        lobbyView.SetInteractable(free);
+        waitingView.SetInteractable(free);
+        gameView.SetInteractable(free);
     }
 
     // True if the reply answers the request we are waiting for; that request is then done
@@ -327,42 +441,100 @@ public class Session : MonoBehaviour {
     // Same rule as the server: an invalid message is a strike, the 3rd one disconnects
     void Strike(string reason) {
         strikes++;
-        Debug.LogWarning("[net] invalid message from server (" + strikes + "/" + MaxStrikes + "): " + reason);
+        Log.Warning("[net] invalid message from server (" + strikes + "/" + MaxStrikes + "): " + reason);
         if (strikes >= MaxStrikes)
             Disconnect("The server sent invalid messages");
     }
 
+    // The connection closed or the server went silent: after login we try to get back
+    // (the server keeps a seat in a game for 60 s), before login it is an error
+    void ConnectionLost(string reason) {
+        if (reconnecting) {
+            Log.Info("[net] reconnect attempt failed: " + reason);
+            DropConnection();
+            nextAttempt = Time.realtimeSinceStartup + RetryDelay;
+            return;
+        }
+        if (!IsLoggedIn()) {
+            Disconnect(reason);
+            return;
+        }
+        Log.Warning("[net] server unreachable (" + reason + "), reconnecting");
+        stateBeforeOutage = state;
+        reconnecting = true; // before DropConnection, so its panel switch keeps the current panel
+        reconnectUntil = Time.realtimeSinceStartup + ReconnectWindow;
+        nextAttempt = Time.realtimeSinceStartup;
+        DropConnection();
+    }
+
+    // Starts the next attempt when it is due, gives up after ReconnectWindow
+    void UpdateReconnect(float now) {
+        if (now >= reconnectUntil) {
+            Disconnect("Lost connection to the server. Connect again when it is reachable.");
+            return;
+        }
+        banner.Show("Server unreachable, reconnecting... " + Mathf.CeilToInt(reconnectUntil - now) + " s");
+        if (connection == null && now >= nextAttempt) {
+            Log.Info("[net] reconnecting to " + host + ":" + port);
+            connection = new Connection();
+            connection.Connect(host, port);
+            SetState(ClientState.Connecting);
+        }
+    }
+
+    void StopReconnecting() {
+        reconnecting = false;
+        banner.Hide();
+        UpdateInteractable();
+        ShowPanel(); // the state may not change (Offline between attempts), the panel does
+    }
+
     // Closes the connection and goes back to the login panel with an error
     void Disconnect(string reason) {
-        Debug.Log("[net] disconnected: " + reason);
+        Log.Info("[net] disconnected: " + reason);
         CloseConnection();
         loginView.ShowError(reason);
     }
 
     void CloseConnection() {
-        connection?.Close();
-        connection = null;
+        StopReconnecting();
         showingResult = false;
-        SetPending(null);
-        SetState(ClientState.Offline);
+        DropConnection();
         loginView.SetInteractable(true);
     }
+
+    // Closes the current connection; its events still in the queue are dropped with it
+    void DropConnection() {
+        connection?.Close();
+        connection = null;
+        pingsInFlight = 0;
+        awaitingGameState = false;
+        SetPending(null);
+        SetState(ClientState.Offline);
+    }
+
+    bool IsConnected() => connection != null && state != ClientState.Offline && state != ClientState.Connecting;
+
+    bool IsLoggedIn() => state == ClientState.Lobby || state == ClientState.Waiting || InGame(state);
+
+    static bool InGame(ClientState s) => s == ClientState.MyTurn || s == ClientState.OpponentTurn;
 
     void SetState(ClientState newState) {
         if (newState == state)
             return;
-        Debug.Log("[state] " + state + " -> " + newState);
+        Log.Info("[state] " + state + " -> " + newState);
         state = newState;
         ShowPanel();
     }
 
-    // One panel per state; after a game the board stays until Back to lobby
+    // One panel per state; after a game the board stays until Back to lobby,
+    // and while reconnecting the panel from before the outage stays
     void ShowPanel() {
-        bool inGame = state == ClientState.MyTurn || state == ClientState.OpponentTurn;
-        loginView.gameObject.SetActive(state == ClientState.Offline || state == ClientState.Connecting || state == ClientState.Login);
-        lobbyView.gameObject.SetActive(state == ClientState.Lobby && !showingResult);
-        waitingView.gameObject.SetActive(state == ClientState.Waiting);
-        gameView.gameObject.SetActive(inGame || (state == ClientState.Lobby && showingResult));
+        ClientState shown = reconnecting ? stateBeforeOutage : state;
+        loginView.gameObject.SetActive(shown == ClientState.Offline || shown == ClientState.Connecting || shown == ClientState.Login);
+        lobbyView.gameObject.SetActive(shown == ClientState.Lobby && !showingResult);
+        waitingView.gameObject.SetActive(shown == ClientState.Waiting);
+        gameView.gameObject.SetActive(InGame(shown) || (shown == ClientState.Lobby && showingResult));
     }
 
     string ResultText(string winner, string reason) {

@@ -44,10 +44,12 @@ public class GameView : MonoBehaviour {
     bool myTurn;
     bool interactable = true;
     string opponent;
+    Color opponentColor; // the label's colour from the scene, while the opponent is online
     int selected = -1; // square index file + 8 * rank, -1 if none
     string lastMove;
 
     void Awake() {
+        opponentColor = opponentText.color;
         resignButton.onClick.AddListener(() => ResignRequested?.Invoke());
         backButton.onClick.AddListener(() => BackRequested?.Invoke());
         for (int i = 0; i < 64; i++) {
@@ -88,7 +90,7 @@ public class GameView : MonoBehaviour {
         playWhite = white;
         opponent = opponentNick;
         playerText.text = me + (white ? " (white)" : " (black)");
-        opponentText.text = opponentNick + (white ? " (black)" : " (white)");
+        ShowOpponent(true);
         selected = -1;
         lastMove = null;
         resignButton.gameObject.SetActive(true);
@@ -124,7 +126,21 @@ public class GameView : MonoBehaviour {
         Redraw();
     }
 
-    // false while waiting for a reply
+    // The server keeps an offline opponent's seat for 60 s and the game waits
+    public void SetOpponentOnline(bool online) {
+        ShowOpponent(online);
+        if (online)
+            ShowStatus(opponent + " is back");
+        else
+            ShowError(opponent + " is unreachable, waiting up to 60 s");
+    }
+
+    void ShowOpponent(bool online) {
+        opponentText.text = opponent + (playWhite ? " (black)" : " (white)") + (online ? "" : " - offline");
+        opponentText.color = online ? opponentColor : errorColor;
+    }
+
+    // false while waiting for a reply or reconnecting
     public void SetInteractable(bool value) {
         interactable = value;
         resignButton.interactable = value;

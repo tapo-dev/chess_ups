@@ -76,6 +76,7 @@ public class Message {
     public static bool IsWinner(string s) => IsColour(s) || s == "DRAW";
     public static bool IsReason(string s) => s == "CHECKMATE" || s == "STALEMATE" || s == "RESIGN" || s == "OPPONENT_LEFT";
     public static bool IsErrorCode(string s) => Array.IndexOf(ErrorCodes, s) >= 0;
+    public static bool IsOnlineFlag(string s) => s == "ONLINE" || s == "OFFLINE";
 
     // ROOMS count entry...: exactly count entries, numbered 0 to count-1 in order
     public static bool TryParseRooms(Message msg, out RoomInfo[] rooms) {
