@@ -1,11 +1,15 @@
 #pragma once
 
+#include <chrono>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "message.h"
 #include "chess.h"
+
+// The client sends PING every 3 s, so this is about 3 missed PINGs
+const std::chrono::seconds CLIENT_TIMEOUT(10);
 
 enum class State {
     LOGIN,
@@ -23,6 +27,7 @@ struct Client {
     State state = State::LOGIN;
     std::string nick;
     int room = -1;
+    std::chrono::steady_clock::time_point last_heard;
 };
 
 struct Room {
@@ -81,6 +86,9 @@ class Server {
         // Can leave in many ways, such as LEAVE, LOGOUT, Ctrl+C / lost connection, 3rd strike
         // a line thats too long, a relogin
         void remove_from_room(Client &client);
+
+        // Marks clients that have sent nothing for CLIENT_TIMEOUT as closing
+        void check_timeouts();
 
         // ALL HANDLERS
 

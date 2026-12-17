@@ -1,3 +1,5 @@
+#include <cerrno>
+#include <chrono>
 #include <iostream>
 #include <vector>
 #include <unordered_map>
@@ -27,6 +29,7 @@ bool Server::accept_client() {
     // the new client gets into the poll list at the next pass of run()
     Client client;
     client.fd = client_skt;
+    client.last_heard = std::chrono::steady_clock::now();
     clients[client_skt] = client;
     return true;
 }
@@ -38,6 +41,8 @@ void Server::read_from_client(Client &client) {
         client.closing = true;
         return;
     }
+    // any data counts, even an unfinished line
+    client.last_heard = std::chrono::steady_clock::now();
 
     for (const std::string &line : lines) {
         std::string printable_line = printable(line);
@@ -207,6 +212,20 @@ void Server::remove_from_room(Client &client) {
     // neither seat is this client's anymore: the game already ended in this pass
 }
 
+void Server::check_timeouts() {
+    auto now = std::chrono::steady_clock::now();
+    for (auto &[fd, client] : clients) {
+        if (client.closing) {
+            continue;
+        }
+        if (now - client.last_heard > CLIENT_TIMEOUT) {
+            std::cout << "Timeout (socket " << fd << ", nick "
+                      << (client.nick.empty() ? "-" : client.nick) << ")\n";
+            client.closing = true;
+        }
+    }
+}
+
 bool Server::start() {
     listen_fd = create_listen_socket(config.address, config.port);
     if (listen_fd == -1) {
@@ -226,8 +245,11 @@ bool Server::run() {
             fds.push_back({fd, POLLIN, 0});
         }
 
-        int ret = poll(fds.data(), fds.size(), -1);
+        int ret = poll(fds.data(), fds.size(), 1000);
         if (ret < 0) {
+            if (errno == EINTR) {
+                continue; // interrupted by a signal: start the pass again
+            }
             perror("poll");
             return false;
         }
@@ -262,6 +284,8 @@ bool Server::run() {
                 client.closing = true;
             }
         }
+
+        check_timeouts();
 
         remove_closing_clients();
     }
